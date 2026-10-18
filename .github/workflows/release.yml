@@ -129,10 +129,10 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "46Anarchy ${{ github.ref_name }}"
-          # Detailed notes for THIS release (v0.3.0): filenames carry the
+          # Detailed notes for THIS release (v0.3.1): filenames carry the
           # version — update names + highlights on every version bump.
           releaseBody: |
-            La mise à jour automatique arrive : le launcher se met à jour tout seul, et la pile expérimentale se répare désormais sans intervention.
+            Correctif de performance : le pipeline GPU de chunks (Computium 0.1.1) ne fait plus staller le rendu.
 
             ## Télécharger le bon fichier
 
@@ -140,20 +140,18 @@ jobs:
             ```
             curl -fsSL https://raw.githubusercontent.com/46Anarchy/46Launcher/master/install.sh | bash
             ```
-            Ou en manuel : `46Anarchy_0.3.0_amd64.AppImage` (portable, il suffit de le lancer), `46Anarchy_0.3.0_amd64-v3.AppImage`, `46Anarchy_0.3.0_amd64.deb` (+ jumeau `-v3`), `46Anarchy-0.3.0-1.x86_64.rpm` (+ jumeau `-v3`).
+            Ou en manuel : `46Anarchy_0.3.1_amd64.AppImage` (portable, il suffit de le lancer), `46Anarchy_0.3.1_amd64-v3.AppImage`, `46Anarchy_0.3.1_amd64.deb` (+ jumeau `-v3`), `46Anarchy-0.3.1-1.x86_64.rpm` (+ jumeau `-v3`).
 
-            **Windows** — `46Anarchy_0.3.0_x64-setup.exe` (installeur) ou `46Anarchy_0.3.0_x64_en-US.msi`.
+            **Windows** — `46Anarchy_0.3.1_x64-setup.exe` (installeur) ou `46Anarchy_0.3.1_x64_en-US.msi`.
 
-            **macOS (Apple Silicon)** — `46Anarchy_0.3.0_aarch64.dmg` : glisser dans `/Applications`. Build non signé : clic droit → Ouvrir au premier lancement. Pas de build Mac Intel dans cette version.
+            **macOS (Apple Silicon)** — `46Anarchy_0.3.1_aarch64.dmg` : glisser dans `/Applications`. Build non signé : clic droit → Ouvrir au premier lancement. Pas de build Mac Intel dans cette version.
 
             Pas de Java à installer — le launcher provisionne son propre runtime automatiquement (Temurin 8 pour le classique, GraalVM 21 pour l'expérimental). Il vous faut un compte Microsoft possédant Minecraft: Java Edition.
 
             ## Quoi de neuf
 
-            - **Mise à jour automatique du launcher.** Au démarrage, il vérifie s'il existe une version plus récente et propose de l'installer, puis redémarre tout seul — Windows, macOS et Linux (AppImage). Les paquets `.deb`/`.rpm` continuent de se mettre à jour via la commande d'installation.
-            - **Pile expérimentale auto-réparée.** Le shim de compatibilité du modpack est contrôlé à chaque installation ou vérification : fichier manquant, illisible ou périmé → retéléchargé automatiquement, anciennes versions et doublons nettoyés.
-            - **Fini les plantages silencieux.** Si la release du shim est invalide, le launcher affiche un message clair au lieu de laisser le jeu planter au démarrage.
-            - **Shim de compatibilité épinglé sur la v0.1.1** (jar publié par la CI) ; message explicite pour les paquets `.deb`/`.rpm`, qui ne peuvent pas s'auto-remplacer.
+            - **Computium 0.1.1 inclus** : les readbacks GPU synchrones qui provoquaient des micro-freezes de 2 à 5 secondes pendant l'exploration sont désormais échantillonnés dans le temps ; les journaux de validation sont regroupés (une ligne de stats toutes les ~10 s, les divergences restent loggées immédiatement), avec trois réglages dans `computium.cfg`.
+            - **Nettoyage automatique** des anciennes versions des mods de la pile expérimentale : passer un mod à une nouvelle version ne laisse plus deux copies dans `mods/`.
 
             ## Contenu
 
