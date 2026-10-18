@@ -1932,6 +1932,65 @@ fn compat_jar_is_valid(path: &std::path::Path) -> bool {
     present
 }
 
+/// Clé de famille d'un mod de la pile d'optimisation : nom épinglé, version
+/// retirée (`computium-0.1.1.jar` → `computium`,
+/// `beddium-mc1.7.10-1.2.3-j21.jar` → `beddium-mc1.7.10`). Sert à repérer les
+/// anciennes versions laissées par un changement de pin.
+fn opt_family_key(jar_name: &str) -> String {
+    let stem = jar_name.strip_suffix(".jar").unwrap_or(jar_name);
+    // Qualificatif final non numérique (`-j21`, `-v2`…) : retiré d'abord pour
+    // que la version se termine par un chiffre. Conservateur : ≤ 4 caractères,
+    // alphanumériques, contenant un chiffre — un fichier utilisateur comme
+    // `hodgepodge-fix.jar` n'est pas confondu avec une version.
+    let trimmed = match stem.rfind('-') {
+        Some(i) => {
+            let tail = &stem[i + 1..];
+            let qualifier = !tail.is_empty()
+                && tail.len() <= 4
+                && tail.chars().all(|c| c.is_ascii_alphanumeric())
+                && !tail.starts_with(|c: char| c.is_ascii_digit())
+                && tail.chars().any(|c| c.is_ascii_digit());
+            if qualifier {
+                &stem[..i]
+            } else {
+                stem
+            }
+        }
+        None => stem,
+    };
+    launcher_core::artifact_base(trimmed)
+}
+
+/// Purge les anciennes versions des mods épinglés de la pile d'optimisation
+/// (ex. `computium-0.1.0.jar` après passage à 0.1.1) — FML chargerait les deux
+/// copies (même modid) et refuserait le démarrage.
+fn prune_stale_opt_jars(game_dir: &std::path::Path) {
+    let mods = launcher_core::mods_dir(game_dir);
+    let pinned: Vec<String> = launcher_core::plan_modern_opt_mods()
+        .into_iter()
+        .map(|(_, file)| file)
+        .collect();
+    let families: Vec<String> = pinned.iter().map(|f| opt_family_key(f)).collect();
+    let Ok(entries) = std::fs::read_dir(&mods) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let base = name.strip_suffix(".disabled").unwrap_or(name);
+        if pinned.iter().any(|p| p == base) {
+            continue;
+        }
+        if families.iter().any(|f| f == &opt_family_key(base))
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            eprintln!("[launcher] ancienne version supprimée : mods/{name}");
+        }
+    }
+}
+
 /// Provision the experimental runtime: upstream LWJGL3 library set, GraalVM
 /// 21 (`java21/`, never clobbers `java/`), both coremods in `mods/`, the
 /// optimization stack when `optimizations` is on, and seeded default
@@ -2039,6 +2098,9 @@ async fn exec_modern_phase(
                 return Err("Installation annulée.".to_string());
             }
         }
+        // Même règle que pour le shim : purge des anciennes versions APRÈS le
+        // téléchargement (un échec réseau laisse l'ancien mod en place).
+        prune_stale_opt_jars(game_dir);
     }
 
     // Load-bearing default configs (written only when absent — user edits
@@ -6862,6 +6924,42 @@ mod tests {
         std::fs::write(&garbage, b"not a zip").unwrap();
         assert!(!compat_jar_is_valid(&garbage));
         assert!(!compat_jar_is_valid(&dir.path().join("missing.jar")));
+    }
+
+    #[test]
+    fn opt_prune_removes_only_stale_pinned_families() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = launcher_core::mods_dir(dir.path());
+        std::fs::create_dir_all(&mods).unwrap();
+        for name in [
+            "computium-0.1.0.jar",
+            "computium-0.1.1.jar",
+            "gtnhlib-0.11.40.jar",
+            "hodgepodge-2.7.216.jar",
+            "beddium-mc1.7.10-1.2.2-j21.jar",
+            "computium-addon-mod.jar",
+            "hodgepodge-fix.jar",
+            "mymod-1.0.jar",
+        ] {
+            std::fs::write(mods.join(name), b"x").unwrap();
+        }
+        prune_stale_opt_jars(dir.path());
+        for stale in [
+            "computium-0.1.0.jar",
+            "gtnhlib-0.11.40.jar",
+            "beddium-mc1.7.10-1.2.2-j21.jar",
+        ] {
+            assert!(!mods.join(stale).exists(), "{stale} devait être purgé");
+        }
+        for kept in [
+            "computium-0.1.1.jar",
+            "hodgepodge-2.7.216.jar",
+            "computium-addon-mod.jar",
+            "hodgepodge-fix.jar",
+            "mymod-1.0.jar",
+        ] {
+            assert!(mods.join(kept).exists(), "{kept} devait rester");
+        }
     }
 
     fn assert_french_no_emoji(line: &str) {

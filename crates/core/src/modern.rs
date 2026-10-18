@@ -447,13 +447,16 @@ pub const MODERN_OPT_FALSEPATTERNLIB_URL: &str =
     "https://github.com/FalsePattern/FalsePatternLib/releases/download/1.12.2/falsepatternlib-mc1.7.10-1.12.2.jar";
 pub const MODERN_OPT_FALSEPATTERNLIB_FILE: &str = "falsepatternlib-mc1.7.10-1.12.2.jar";
 /// Computium (GPU chunk command generation + indirect draws, Beddium
-/// companion). Pinned to v0.1.0: generates on GPU, draws indirect, and
-/// self-validates with automatic fallback to stock Beddium rendering.
+/// companion). Pinned to v0.1.1: les readbacks GPU synchrones (compteur +
+/// heartbeat) sont échantillonnés dans le temps — v0.1.0 en faisait un par
+/// fill généré, ce qui stallait le rendu 2 à 5 s plusieurs fois par minute —
+/// et ses logs de validation sont regroupés (stats toutes les ~10 s,
+/// divergences toujours loggées).
 /// Hooks Beddium's classes, so it loads last; harmless without Beddium
 /// (mixins skip silently) and inert unless its config enables phases.
 pub const MODERN_OPT_COMPUTIUM_URL: &str =
-    "https://github.com/TaxMachine/Computium/releases/download/v0.1.0/computium-0.1.0.jar";
-pub const MODERN_OPT_COMPUTIUM_FILE: &str = "computium-0.1.0.jar";
+    "https://github.com/TaxMachine/Computium/releases/download/v0.1.1/computium-0.1.1.jar";
+pub const MODERN_OPT_COMPUTIUM_FILE: &str = "computium-0.1.1.jar";
 
 /// Optimization mod downloads: `(url, mods-dir file name)` in load-safe
 /// order (GTNHLib first — Hodgepodge builds on it).
@@ -1182,7 +1185,7 @@ mod tests {
                 "falsepatternlib-mc1.7.10-1.12.2.jar",
                 "falsetweaks-mc1.7.10-4.4.5.jar",
                 "beddium-mc1.7.10-1.2.3-j21.jar",
-                "computium-0.1.0.jar",
+                "computium-0.1.1.jar",
             ]
         );
         assert!(mods.iter().all(|(u, _)| u.starts_with("https://")));
