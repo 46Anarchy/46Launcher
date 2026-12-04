@@ -34,6 +34,27 @@ Deux variantes CPU existent pour Linux x86-64 : `baseline` (tourne partout) et `
 curl -fsSL https://raw.githubusercontent.com/46Anarchy/46Launcher/master/install.sh | bash -s -- --dry-run
 ```
 
+### Nix (Linux x86-64 / ARM64)
+
+Avec Nix et les flakes activés, lancez directement le launcher (compilé depuis les sources) :
+
+```sh
+nix run github:46Anarchy/46Launcher
+```
+
+Pour l'installer dans votre profil Nix et le lancer ensuite avec `46anarchy` :
+
+```sh
+nix profile install github:46Anarchy/46Launcher
+46anarchy
+```
+
+Pour contribuer, `nix develop` ouvre un environnement avec Rust, Tauri et les dépendances Linux ; lancez ensuite :
+
+```sh
+cd src-tauri && cargo tauri dev
+```
+
 ### Installation manuelle
 
 Téléchargez le fichier depuis [Releases](https://github.com/46Anarchy/46Launcher/releases), puis :

@@ -3,6 +3,8 @@
 # Rust build outputs (workspace root, Tauri harness, anywhere nested).
 # The workspace target/ alone is ~15GB — never commit it.
 target/
+result
+result-*
 
 # Tauri bundler workdir (Windows installer toolchain, downloaded on demand).
 src-tauri/WixTools/
