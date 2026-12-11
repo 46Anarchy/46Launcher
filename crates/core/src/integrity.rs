@@ -505,6 +505,92 @@ pub fn plan_downloads_for_current_os(manifest: &Manifest, game_dir: &Path) -> Ve
     plan_downloads(manifest, game_dir, Os::current())
 }
 
+/// How one CDN entry changed between the installed snapshot (`cdn_last.json`)
+/// and the fresh manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentChangeKind {
+    /// Present in the fresh manifest only (new mod / new file).
+    Added,
+    /// Present in the snapshot only (withdrawn from the CDN).
+    Removed,
+    /// Same destination, different bytes (`size` or `sha1` changed — a mod update).
+    Modified,
+}
+
+/// One changed file between two CDN plans (see [`diff_plans`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentChange {
+    /// Manifest file name (e.g. `"PalaMod-9.5.0.jar"`).
+    pub name: String,
+    /// Destination relative to the game dir, slash-separated (stable key).
+    pub rel: String,
+    /// What changed.
+    pub kind: ContentChangeKind,
+}
+
+/// Diff two CDN plans (same game dir, same mode filtering) by resolved
+/// destination: reports entries the CDN added, removed, or re-published with
+/// different bytes.
+///
+/// This is the actual mod-update check: the top-level manifest `version` is
+/// only bumped sometimes, so comparing versions alone misses single-mod
+/// updates (new `sha1`/`size` under an unchanged version). No disk access, no
+/// hashing — pure manifest-vs-manifest compare over ~500 entries, cheap
+/// enough to run on every freshness probe.
+///
+/// Duplicate destinations inside one plan (the CDN lists files twice, or two
+/// models converging) collapse — first occurrence wins — so a doubled
+/// listing never reports a phantom change.
+pub fn diff_plans(old: &[PlannedFile], new: &[PlannedFile], game_dir: &Path) -> Vec<ContentChange> {
+    use std::collections::{HashMap, HashSet};
+    fn rel_of(game_dir: &Path, dest: &Path) -> String {
+        dest.strip_prefix(game_dir)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| dest.to_string_lossy().replace('\\', "/"))
+    }
+    fn fingerprint(p: &PlannedFile) -> (u64, String) {
+        (p.file.size, p.file.sha1.trim().to_ascii_lowercase())
+    }
+    let mut before: HashMap<String, &PlannedFile> = HashMap::with_capacity(old.len());
+    for p in old {
+        before.entry(rel_of(game_dir, &p.dest)).or_insert(p);
+    }
+    let mut after: HashMap<String, &PlannedFile> = HashMap::with_capacity(new.len());
+    for p in new {
+        after.entry(rel_of(game_dir, &p.dest)).or_insert(p);
+    }
+    let mut emitted: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for p in new {
+        let rel = rel_of(game_dir, &p.dest);
+        let change = match before.get(&rel) {
+            None => Some(ContentChangeKind::Added),
+            Some(prev) if fingerprint(prev) != fingerprint(p) => Some(ContentChangeKind::Modified),
+            Some(_) => None,
+        };
+        if let Some(kind) = change {
+            if emitted.insert(rel.clone()) {
+                out.push(ContentChange {
+                    name: p.file.name.clone(),
+                    rel,
+                    kind,
+                });
+            }
+        }
+    }
+    for p in old {
+        let rel = rel_of(game_dir, &p.dest);
+        if !after.contains_key(&rel) && emitted.insert(rel.clone()) {
+            out.push(ContentChange {
+                name: p.file.name.clone(),
+                rel,
+                kind: ContentChangeKind::Removed,
+            });
+        }
+    }
+    out
+}
+
 /// Plafond bytecode du runtime classique (Java 8, FML 1.7.10/ASM 5).
 pub const CLASSIC_MAX_CLASS_VERSION: u32 = 52;
 /// Plafond bytecode du runtime expérimental (Java 21).
@@ -653,6 +739,122 @@ mod tests {
             .collect();
         assert!(windows.contains(&"windows-native.dll"));
         assert!(!windows.contains(&"linux-native.so"));
+    }
+
+    fn mods_manifest(version: &str, files_json: &str) -> Manifest {
+        parse_manifest(&format!(
+            r#"{{
+            "name": "t", "root": "t", "version": "{version}", "assetIndex": "",
+            "mc_version": "1.7.10",
+            "maintenance": {{"enabled": false, "message": ""}},
+            "main": "net.minecraft.launchwrapper.Launch",
+            "arguments": {{"game": [], "jvm": []}},
+            "models": [{{"name": "mods", "dest": "mods"}}],
+            "files": [{files_json}]
+        }}"#,
+        ))
+        .unwrap()
+    }
+
+    fn mod_entry(name: &str, size: u64, sha1: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "model": "mods",
+                "url": "https://x/{name}", "size": {size}, "sha1": "{sha1}",
+                "path": "{name}", "os": []}}"#
+        )
+    }
+
+    #[test]
+    fn diff_plans_empty_for_identical_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let m = mods_manifest(
+            "v1",
+            &format!(
+                "{},{}",
+                mod_entry("PalaMod-9.5.0.jar", 100, "aa"),
+                mod_entry("Apollon-9.1.0.jar", 200, "bb"),
+            ),
+        );
+        let plan = plan_downloads(&m, game, Os::Linux);
+        assert!(diff_plans(&plan, &plan, game).is_empty());
+        // Same content, different top-level version: still no content change.
+        let m2 = mods_manifest(
+            "v2",
+            &format!(
+                "{},{}",
+                mod_entry("PalaMod-9.5.0.jar", 100, "aa"),
+                mod_entry("Apollon-9.1.0.jar", 200, "bb"),
+            ),
+        );
+        let plan2 = plan_downloads(&m2, game, Os::Linux);
+        assert!(diff_plans(&plan, &plan2, game).is_empty());
+    }
+
+    #[test]
+    fn diff_plans_detects_mod_update_without_version_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        // Same manifest version, one mod re-published with a new hash.
+        let before = mods_manifest("v1", &mod_entry("PalaMod-9.5.0.jar", 100, "aa"));
+        let after = mods_manifest("v1", &mod_entry("PalaMod-9.5.0.jar", 120, "cc"));
+        let changes = diff_plans(
+            &plan_downloads(&before, game, Os::Linux),
+            &plan_downloads(&after, game, Os::Linux),
+            game,
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].name, "PalaMod-9.5.0.jar");
+        assert_eq!(changes[0].rel, "mods/PalaMod-9.5.0.jar");
+        assert_eq!(changes[0].kind, ContentChangeKind::Modified);
+    }
+
+    #[test]
+    fn diff_plans_detects_added_and_removed_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let before = mods_manifest("v1", &mod_entry("OldMod-1.0.jar", 10, "aa"));
+        let after = mods_manifest(
+            "v1",
+            &format!(
+                "{},{}",
+                mod_entry("OldMod-1.0.jar", 10, "aa"),
+                mod_entry("Mount-6.1.0.jar", 20, "bb"),
+            ),
+        );
+        // Withdrawn from the CDN…
+        let gone = mods_manifest("v1", &mod_entry("Mount-6.1.0.jar", 20, "bb"));
+        let removed = diff_plans(
+            &plan_downloads(&after, game, Os::Linux),
+            &plan_downloads(&gone, game, Os::Linux),
+            game,
+        );
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "OldMod-1.0.jar");
+        assert_eq!(removed[0].kind, ContentChangeKind::Removed);
+        // …and newly published.
+        let added = diff_plans(
+            &plan_downloads(&before, game, Os::Linux),
+            &plan_downloads(&after, game, Os::Linux),
+            game,
+        );
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].name, "Mount-6.1.0.jar");
+        assert_eq!(added[0].kind, ContentChangeKind::Added);
+    }
+
+    #[test]
+    fn diff_plans_ignores_doubled_cdn_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        // The CDN lists every file twice: same entry, same bytes.
+        let entry = mod_entry("PalaMod-9.5.0.jar", 100, "aa");
+        let doubled = mods_manifest("v1", &format!("{entry},{entry}"));
+        let single = mods_manifest("v1", &entry);
+        let plan_doubled = plan_downloads(&doubled, game, Os::Linux);
+        let plan_single = plan_downloads(&single, game, Os::Linux);
+        assert!(diff_plans(&plan_doubled, &plan_single, game).is_empty());
+        assert!(diff_plans(&plan_single, &plan_doubled, game).is_empty());
     }
 
     /// Manifeste miroir du CDN pour la non-régression serveur dédié :

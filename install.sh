@@ -28,6 +28,7 @@
 #   FAKE_MACHINE     overrides `uname -m`.
 #   OSTREE_BOOTED    ostree marker path, default "/run/ostree-booted".
 #   OS_RELEASE       os-release source, default "/etc/os-release".
+#   NIX_STORE        nix store marker path, default "/nix/store".
 #   INSTALL_SH_LIB=1 source this file for its functions only (no install).
 #
 # Dependencies: only `curl` (+ `sudo` when not running as root).
@@ -50,11 +51,15 @@ ARCH_VARIANT="${ARCH_VARIANT:-auto}"
 PROC_CPUINFO="${PROC_CPUINFO:-/proc/cpuinfo}"
 # os-release source (overridable for tests).
 OS_RELEASE="${OS_RELEASE:-/etc/os-release}"
+# nix store marker (overridable for tests): present == NixOS-like host.
+NIX_STORE="${NIX_STORE:-/nix/store}"
 # ostree-booted marker (overridable for tests): present == immutable system.
 OSTREE_BOOTED="${OSTREE_BOOTED:-/run/ostree-booted}"
 # x86-64-v3 ISA gate: AVX/AVX2/BMI1-2/FMA/LZCNT/MOVBE/OSXSAVE
 # (~2013+ CPUs: Intel Haswell+, AMD Excavator / Zen+ and newer).
 V3_REQUIRED_FLAGS="avx avx2 bmi1 bmi2 fma lzcnt movbe osxsave"
+# NixOS-like host flag, set by detect_format (see the NixOS branch there).
+NIXOS_HOST=0
 
 DRY_RUN=0
 
@@ -118,9 +123,22 @@ detect_format() {
     FORMAT="appimage"
     reason="no /etc/os-release match (or file missing), using portable fallback"
     if [ -r "$OS_RELEASE" ]; then
+        # `|| true` on both greps: NixOS ships no ID_LIKE line and a distro
+        # may omit ID — with `set -o pipefail` a no-match grep would exit 1
+        # and kill the whole installer (silent death before any decision).
         # shellcheck disable=SC1091
-        os_id="$(grep -m 1 -E '^ID=' "$OS_RELEASE" | cut -d= -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]')"
-        os_like="$(grep -m 1 -E '^ID_LIKE=' "$OS_RELEASE" | cut -d= -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]')"
+        os_id="$(grep -m 1 -E '^ID=' "$OS_RELEASE" | cut -d= -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]' || true)"
+        os_like="$(grep -m 1 -E '^ID_LIKE=' "$OS_RELEASE" | cut -d= -f2 | tr -d '"' | tr '[:upper:]' '[:lower:]' || true)"
+    fi
+
+    # NixOS first: the AppImage installs fine, but the JVMs the launcher
+    # downloads only execute with nix-ld enabled — warn loudly instead of
+    # letting users discover a dead `bin/java` at first launch.
+    if [ "$os_id" = "nixos" ] || [ -d "$NIX_STORE" ]; then
+        FORMAT="appimage"
+        reason="NixOS (nix store present), using portable AppImage"
+        NIXOS_HOST=1
+        return
     fi
 
     # Immutable/atomic desktops must never get native packages (no dnf/apt
@@ -438,5 +456,20 @@ case "$FORMAT" in
     rpm) install_rpm ;;
     *)   install_appimage ;;
 esac
+
+# --- NixOS guidance ----------------------------------------------------------
+# On a NixOS host the launcher runs (AppImage + nix-ld or appimage-run), but
+# the JVMs it downloads (Temurin 8 / GraalVM 21) only execute once nix-ld
+# is enabled — the launcher detects this at runtime, prefers a system JDK
+# and names the fix in its errors, so say it up front too.
+if [ "$NIXOS_HOST" -eq 1 ]; then
+    info ""
+    info "NixOS détecté — note pour le premier lancement :"
+    info "  L'AppImage doit être lancée via appimage-run, ou avec nix-ld activé"
+    info "  (programs.nix-ld.enable = true; + webkitgtk, puis nixos-rebuild switch)."
+    info "  Le launcher détecte NixOS : un Java système (nixpkgs) est utilisé"
+    info "  automatiquement pour le jeu — ex. environment.systemPackages = [ pkgs.temurin-jre-8 ];"
+    info "  ou définissez un chemin Java personnalisé dans les réglages du launcher."
+fi
 
 info "46Anarchy installed successfully."

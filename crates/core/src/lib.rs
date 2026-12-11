@@ -28,7 +28,7 @@ pub mod os;
 pub use error::{CoreError, Result};
 
 // --- os ---
-pub use os::{is_allowed, is_allowed_for, system_memory_mb, Os};
+pub use os::{host_is_nixos, host_is_nixos_from, is_allowed, is_allowed_for, system_memory_mb, Os};
 
 // --- manifest ---
 pub use manifest::{
@@ -38,12 +38,12 @@ pub use manifest::{
 
 // --- integrity ---
 pub use integrity::{
-    cdn_libraries_stale, check_jar_class_versions, class_version_cap_for, file_allowed,
+    cdn_libraries_stale, check_jar_class_versions, class_version_cap_for, diff_plans, file_allowed,
     is_cdn_patched_lwjgl, is_dedicated_server_file, is_file_blacklisted, is_libraries_model,
     is_palaforge_file, max_class_version_in_jar, model_allowed, plan_dedupe_key, plan_downloads,
     plan_downloads_for_current_os, resolve_local_path, should_download, validate_rel_path,
-    PlannedFile, BLACKLISTED_FILES, CLASSIC_MAX_CLASS_VERSION, DEDICATED_SERVER_PATH_PREFIX,
-    EXPERIMENTAL_MAX_CLASS_VERSION,
+    ContentChange, ContentChangeKind, PlannedFile, BLACKLISTED_FILES, CLASSIC_MAX_CLASS_VERSION,
+    DEDICATED_SERVER_PATH_PREFIX, EXPERIMENTAL_MAX_CLASS_VERSION,
 };
 
 // --- hash ---
@@ -71,9 +71,10 @@ pub use java::{
     java8_status, java_exe_name, java_home_bin, java_home_bin_for, java_home_bin_in,
     java_version_output, java_version_warning, java_warning_for, parse_java_major, provision_java8,
     provision_java8_from_url, provision_temurin, provision_temurin_from_url, resolve_java,
-    resolve_java_for, resolve_java_with_home, temurin_arch_for, temurin_archive_kind_for,
-    temurin_os_for, temurin_url_current, temurin_url_current_for_major, temurin_url_for,
-    temurin_url_for_major, Java8Status, JavaCheck, JavaProgressCallback, TEMURIN_API_BASE,
+    resolve_java_for, resolve_java_host, resolve_java_with_home, temurin_arch_for,
+    temurin_archive_kind_for, temurin_os_for, temurin_url_current, temurin_url_current_for_major,
+    temurin_url_for, temurin_url_for_major, Java8Status, JavaCheck, JavaProgressCallback,
+    NIXOS_RUNTIME_HINT, nixos_dead_runtime_error, TEMURIN_API_BASE,
 };
 
 // --- launch ---
@@ -90,7 +91,8 @@ pub use modern::{
     modern_cdn_lib_wanted, modern_classpath_entries, modern_dedupe_newest, modern_env_vars,
     modern_jvm_extra_args, modern_lib_allowed, modern_opt_mods_stale, modern_os_name,
     modern_runtime_stale, modern_stash_dir, plan_modern_coremods, plan_modern_libraries,
-    plan_modern_opt_mods, resolve_modern_java, restore_modern_stack, seed_modern_configs,
+    plan_modern_opt_mods, resolve_modern_java, resolve_modern_java_with_fallback,
+    restore_modern_stack, seed_modern_configs,
     stash_modern_stack, ModernProfile, GRAALVM_VERSION, MODERN_CACHE_FILE, MODERN_CDN_LIBS,
     MODERN_CLASSLOADER_FLAG, MODERN_COMPAT_FILE, MODERN_COMPAT_URL, MODERN_COREMOD_URL,
     MODERN_GC_TUNING, MODERN_JAVA_DIR, MODERN_JAVA_MAJOR, MODERN_JVM_WALL, MODERN_LWJGL3IFY_FILE,

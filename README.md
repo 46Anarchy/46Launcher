@@ -106,6 +106,19 @@ Les fichiers du jeu (`~/.46anarchy`) sont conservés ; supprimez ce dossier pour
 
 - **Fenêtre vide ou noire (NVIDIA / pilotes récents)** : lancez une fois avec
   `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` pour confirmer que c'est le rendu GPU.
+- **NixOS** : les JVM pré-construites téléchargées par le launcher (Temurin 8,
+  GraalVM 21) ne s'exécutent pas telles quelles — NixOS n'a pas d'interpréteur
+  dynamique standard sans `programs.nix-ld`. Le launcher détecte NixOS et
+  utilise alors automatiquement le Java système (installez p.ex.
+  `pkgs.temurin-jre-8` ou un JDK 21) ; sinon, activez `programs.nix-ld`, ou
+  définissez un chemin Java personnalisé dans les réglages. L'installation
+  AppImage via `install.sh` fonctionne normalement.
+- **Windows — « Ouvrez dans l'app Tauri — backend indisponible »** : si le
+  message apparaît DANS l'application (pas dans un navigateur), c'est presque
+  toujours le WebView2 Runtime absent ou trop ancien — réinstallez « Microsoft
+  Edge WebView2 Runtime » puis relancez. Le launcher attend maintenant
+  quelques secondes que le backend apparaisse et réessaie une fois
+  automatiquement avant d'afficher ce message.
 - **Linux demande de déverrouiller le keyring au premier démarrage** : normal
   (gnome-keyring / kwallet), une seule fois — c'est là que vit votre session.
 - **La connexion a expiré** : onglet Comptes → Actualiser le compte, ou

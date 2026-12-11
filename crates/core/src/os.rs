@@ -127,6 +127,47 @@ pub fn system_memory_mb() -> u64 {
     mb.clamp(512, 2 * 1024 * 1024)
 }
 
+/// Host-NixOS detection (runtime ELF quirk gate).
+///
+/// On NixOS the standard dynamic loader path (`/lib64/ld-linux-x86-64.so.2`)
+/// does not exist unless `programs.nix-ld` is enabled, so ELF binaries the
+/// launcher downloads (Temurin 8, GraalVM 21) exist on disk but cannot
+/// execute. Knowing the host is NixOS lets Java resolution prefer a
+/// system-installed JVM (nixpkgs) and lets provisioning errors name the fix
+/// instead of the generic "`java -version` illisible".
+///
+/// Probes, in order: `/etc/os-release` `ID=nixos` (covers bare NixOS), then
+/// `/nix/store` existence (covers Nix-on-other-Linux and containers where
+/// os-release is the host's). Result cached: read-only probes, called from
+/// every install/play.
+pub fn host_is_nixos() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        host_is_nixos_from(
+            std::fs::read_to_string("/etc/os-release").ok().as_deref(),
+            std::path::Path::new("/nix/store").exists(),
+        )
+    })
+}
+
+/// Pure core of [`host_is_nixos`] (hermetic tests): `true` when the
+/// os-release content carries `ID=nixos`, or `/nix/store` is reported
+/// present.
+pub fn host_is_nixos_from(os_release: Option<&str>, nix_store_exists: bool) -> bool {
+    if let Some(content) = os_release {
+        // Only the exact `ID=` line counts: `ID_LIKE` stays empty on NixOS
+        // and a stray `VARIANT_ID=nixos` must never match.
+        for line in content.lines() {
+            if let Some(id) = line.strip_prefix("ID=") {
+                if id.trim().trim_matches('"').eq_ignore_ascii_case("nixos") {
+                    return true;
+                }
+            }
+        }
+    }
+    nix_store_exists
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +217,25 @@ mod tests {
         // host): more than 512 MiB, less than 2 TiB.
         let mb = system_memory_mb();
         assert!((512..=2 * 1024 * 1024).contains(&mb), "saw {mb} MiB");
+    }
+
+    #[test]
+    fn nixos_detection_reads_the_id_line_only() {
+        // Bare NixOS: ID=nixos, quoted or not, any case.
+        assert!(host_is_nixos_from(Some("ID=nixos\n"), false));
+        assert!(host_is_nixos_from(Some("ID=\"nixos\"\n"), false));
+        assert!(host_is_nixos_from(Some("ID=NixOS\n"), false));
+        // VARIANT_ID or a comment mentioning nixos must never match.
+        assert!(!host_is_nixos_from(Some("ID=ubuntu\nVARIANT_ID=nixos\n"), false));
+        assert!(!host_is_nixos_from(
+            Some("# nixos everywhere!\nID=fedora\n"),
+            false
+        ));
+        // Nix store present (Nix on another distro / container): true even
+        // when os-release is the host's.
+        assert!(host_is_nixos_from(Some("ID=arch\n"), true));
+        // Neither signal: not NixOS.
+        assert!(!host_is_nixos_from(Some("ID=fedora\n"), false));
+        assert!(!host_is_nixos_from(None, false));
     }
 }

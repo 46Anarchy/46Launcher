@@ -218,14 +218,39 @@
   var tauriEvent = window.__TAURI__ && window.__TAURI__.event ? window.__TAURI__.event : null;
   var HAS_TAURI = !!(tauriCore && tauriCore.invoke);
 
+  // Course WebView2 (tauri#12990 / #12694) : sur certaines machines Windows
+  // le script injecté qui définit `window.__TAURI__` s'exécute APRÈS les
+  // propres scripts de la page. Le pont est donc relu à chaud au lieu
+  // d'être figé au chargement — une injection tardive reste utilisable, et
+  // l'amorçage l'attend (voir le gestionnaire DOMContentLoaded) avant de
+  // déclarer le backend indisponible.
+  function tauriBridgeReady() {
+    var core = window.__TAURI__ && window.__TAURI__.core;
+    return !!(core && core.invoke);
+  }
+
+  // Indices solides qu'on tourne DANS le WebView Tauri même sans l'API
+  // globale : objet interne IPC, ou origines réservées à l'app.
+  function insideTauriWebview() {
+    try {
+      if (window.__TAURI_INTERNALS__) return true;
+      var loc = window.location;
+      if (loc && loc.protocol === "tauri:") return true;
+      if (loc && loc.hostname === "ipc.localhost") return true;
+    } catch (e) {}
+    return false;
+  }
+
   function invoke(cmd, args) {
-    if (HAS_TAURI) return tauriCore.invoke(cmd, args || {});
+    var core = window.__TAURI__ && window.__TAURI__.core;
+    if (core && core.invoke) return core.invoke(cmd, args || {});
     return Promise.reject(NO_TAURI_MSG);
   }
 
   function requireBackend() {
-    if (!HAS_TAURI) toast(NO_TAURI_MSG);
-    return HAS_TAURI;
+    var ready = tauriBridgeReady();
+    if (!ready) toast(NO_TAURI_MSG);
+    return ready;
   }
 
   function isLoginRequired(err) {
@@ -246,6 +271,17 @@
   function showNoBackendMode() {
     var banner = $("demo-banner");
     if (banner) banner.classList.remove("hidden");
+    // Message actionnable : hors Tauri, c'est presque toujours index.html
+    // ouvert en double-clic dans Edge/Chrome au lieu de 46Anarchy.exe. Mais
+    // si la fenêtre EST l'app (WebView2 manquant ou trop ancien, le script
+    // d'init Tauri ne tourne jamais), il faut le dire aussi.
+    var proto = "";
+    try { proto = window.location ? window.location.protocol : ""; } catch (e) {}
+    var hint = (proto === "file:")
+      ? "Vous avez ouvert index.html dans le navigateur : fermez cet onglet et lancez 46Anarchy.exe."
+      : "Backend injoignable : lancez 46Anarchy.exe, pas cette page. Si vous voyez ceci DANS l'app, réinstallez « Microsoft Edge WebView2 Runtime » puis relancez.";
+    var btxt = $("demo-banner-text");
+    if (btxt) btxt.textContent = hint;
     disableBackendActions();
     var sl = $("status-line");
     if (sl) sl.textContent = NO_TAURI_MSG;
@@ -2796,38 +2832,84 @@
       }
     });
 
-    if (tauriEvent && tauriEvent.listen) {
-      tauriEvent.listen("install-progress", function (e) { renderProgress(e.payload); });
-      tauriEvent.listen("console-line", function (e) { glog(e.payload); });
-      tauriEvent.listen("game-outcome", function (e) { handleGameOutcome(e.payload); });
-      tauriEvent.listen("session-changed", function (e) { settleBootAuth(); applySessionUpdate(e.payload); });
-    }
-
     on("btn-dismiss-demo", "click", function () {
       var b = $("demo-banner");
       if (b) b.classList.add("hidden");
     });
-    if (!HAS_TAURI) {
+
+    // Câblage des événements Tauri + sondes + onglet : déplacé dans une
+    // fonction appelée SEULEMENT pont détecté, et relisant la globale au
+    // moment de l'appel — une injection WebView2 tardive reçoit donc aussi
+    // ses écouteurs (voir `tauriBridgeReady`).
+    function wireTauriEvents() {
+      var ev = window.__TAURI__ && window.__TAURI__.event ? window.__TAURI__.event : null;
+      tauriEvent = ev;
+      if (ev && ev.listen) {
+        ev.listen("install-progress", function (e) { renderProgress(e.payload); });
+        ev.listen("console-line", function (e) { glog(e.payload); });
+        ev.listen("game-outcome", function (e) { handleGameOutcome(e.payload); });
+        ev.listen("session-changed", function (e) { settleBootAuth(); applySessionUpdate(e.payload); });
+      }
+    }
+
+    function bootApp() {
+      tauriCore = window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core : null;
+      HAS_TAURI = tauriBridgeReady();
+      wireTauriEvents();
+      switchTab("home");
+      refreshAll();
+      startBootAuthPoll();
+      autoRefreshManifest();
+      setInterval(function () {
+        if (HAS_TAURI && !document.hidden) fetchServerStatus();
+        pollSession();
+      }, STATUS_INTERVAL_MS);
+      setInterval(pollGameStatus, GAME_STATUS_INTERVAL_MS);
+      setInterval(pollInstallProgress, INSTALL_POLL_MS);
+      setInterval(pollConsoleTail, 1000);
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden && HAS_TAURI) {
+          fetchServerStatus();
+          fetchPatchNotes();
+        }
+      });
+    }
+
+    if (HAS_TAURI) {
+      bootApp();
+    } else if (!insideTauriWebview()) {
+      // Navigateur ordinaire (index.html ouvert à la main) : le pont ne
+      // peut plus apparaître, bandeau actionnable immédiat.
       showNoBackendMode();
       switchTab("home");
-      return;
+    } else {
+      // Course d'amorçage WebView2 : le pont peut apparaître quelques
+      // millisecondes après l'exécution des scripts de la page. On attend
+      // (borné) avant de déclarer le backend indisponible ; un unique
+      // rechargement auto-réparateur quand le pont n'est jamais arrivé sur
+      // ce document (les scripts d'init rejouent alors sur le document
+      // frais).
+      var TAURI_WAIT_MS = 5000;
+      var TAURI_POLL_MS = 100;
+      var waitedSince = Date.now();
+      (function waitForTauri() {
+        if (tauriBridgeReady()) { bootApp(); return; }
+        if (Date.now() - waitedSince < TAURI_WAIT_MS) {
+          setTimeout(waitForTauri, TAURI_POLL_MS);
+          return;
+        }
+        var alreadyReloaded = false;
+        try {
+          alreadyReloaded = window.sessionStorage.getItem("46a-tauri-reloaded") === "1";
+        } catch (e) {}
+        if (!alreadyReloaded) {
+          try { window.sessionStorage.setItem("46a-tauri-reloaded", "1"); } catch (e) {}
+          window.location.reload();
+          return;
+        }
+        showNoBackendMode();
+        switchTab("home");
+      })();
     }
-    switchTab("home");
-    refreshAll();
-    startBootAuthPoll();
-    autoRefreshManifest();
-    setInterval(function () {
-      if (HAS_TAURI && !document.hidden) fetchServerStatus();
-      pollSession();
-    }, STATUS_INTERVAL_MS);
-    setInterval(pollGameStatus, GAME_STATUS_INTERVAL_MS);
-    setInterval(pollInstallProgress, INSTALL_POLL_MS);
-    setInterval(pollConsoleTail, 1000);
-    document.addEventListener("visibilitychange", function () {
-      if (!document.hidden && HAS_TAURI) {
-        fetchServerStatus();
-        fetchPatchNotes();
-      }
-    });
   });
 })();

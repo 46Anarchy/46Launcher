@@ -1101,10 +1101,36 @@ impl AppState {
             UpdateStatus::OutOfDate {
                 last_version,
                 new_version,
-            } => (
-                "out_of_date",
-                format!("Mise à jour disponible : {last_version} → {new_version}."),
-            ),
+                changed,
+            } => {
+                // Frontend key stays `out_of_date` (button + labels key on it):
+                // only the detail names the changed mods.
+                if last_version == new_version {
+                    (
+                        "out_of_date",
+                        format!(
+                            "Mise à jour disponible : {} fichier(s) modifié(s) ({}).",
+                            changed.len(),
+                            describe_changed(changed),
+                        ),
+                    )
+                } else if changed.is_empty() {
+                    (
+                        "out_of_date",
+                        format!("Mise à jour disponible : {last_version} → {new_version}."),
+                    )
+                } else {
+                    (
+                        "out_of_date",
+                        format!(
+                            "Mise à jour disponible : {last_version} → {new_version} \
+                             ({} fichier(s) : {}).",
+                            changed.len(),
+                            describe_changed(changed),
+                        ),
+                    )
+                }
+            }
             UpdateStatus::CdnFailure(e) => ("cdn_failure", format!("Comparaison impossible : {e}")),
         };
         let (maintenance_enabled, maintenance_message) = self
@@ -1336,10 +1362,15 @@ fn apply_modern_launch_for(
     // must never break launch — the next install/play re-provisions it).
     if settings.java_path.trim().is_empty() {
         debug_assert_eq!(launcher_core::java_runtime_for_flavor(true), "graalvm21");
-        match launcher_core::resolve_modern_java(game_dir) {
-                Some(java21) => {
+        match launcher_core::resolve_modern_java_with_fallback(game_dir) {
+                Some((java21, note)) => {
                     if let Some(first) = argv.first_mut() {
                         *first = java21.to_string_lossy().into_owned();
+                    }
+                    // NixOS : repli système — avertir sans bloquer (le
+                    // GraalVM téléchargé y est non exécutable sans nix-ld).
+                    if let Some(line) = note {
+                        warnings.push(line);
                     }
                 }
                 None => warnings.push(
@@ -1648,11 +1679,80 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// Recompute freshness of `fresh` against the on-disk `cdn_last.json`.
-pub fn freshness_against_cache(game_dir: &Path, fresh: &Manifest) -> UpdateStatus {
+///
+/// Version compare first (cheap); when versions agree, diff the active-mode
+/// CDN plans file by file ([`launcher_core::diff_plans`]) so a single mod
+/// update published WITHOUT a manifest version bump still surfaces as
+/// [`UpdateStatus::OutOfDate`] instead of a false "À jour".
+pub fn freshness_against_cache(
+    game_dir: &Path,
+    fresh: &Manifest,
+    experimental: bool,
+) -> UpdateStatus {
     let cached = load_manifest(&launcher_core::cdn_last_path(game_dir))
         .ok()
         .flatten();
-    compare_manifests(cached.as_ref(), Some(fresh))
+    freshness_of_manifests(cached.as_ref(), fresh, game_dir, experimental)
+}
+
+/// Same as [`freshness_against_cache`] with an already-loaded snapshot
+/// (pure composition, directly unit-testable).
+pub fn freshness_of_manifests(
+    cached: Option<&Manifest>,
+    fresh: &Manifest,
+    game_dir: &Path,
+    experimental: bool,
+) -> UpdateStatus {
+    let Some(cached) = cached else {
+        return compare_manifests(None, Some(fresh));
+    };
+    let changed = content_changes(cached, fresh, game_dir, experimental);
+    if cached.version == fresh.version && changed.is_empty() {
+        UpdateStatus::Ok {
+            version: fresh.version.clone(),
+        }
+    } else {
+        UpdateStatus::OutOfDate {
+            last_version: cached.version.clone(),
+            new_version: fresh.version.clone(),
+            changed,
+        }
+    }
+}
+
+/// File names whose CDN entry changed between the installed snapshot and the
+/// fresh manifest, scoped to the active flavor's plan (experimental excludes
+/// the classic-only buckets it never installs — otherwise every probe would
+/// report phantom updates). Sorted, deduped, display-ready.
+pub fn content_changes(
+    cached: &Manifest,
+    fresh: &Manifest,
+    game_dir: &Path,
+    experimental: bool,
+) -> Vec<String> {
+    let old = crate::commands::cdn_plan_for_mode(cached, game_dir, experimental);
+    let new = crate::commands::cdn_plan_for_mode(fresh, game_dir, experimental);
+    let mut names: Vec<String> = launcher_core::diff_plans(&old, &new, game_dir)
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Short display list for status lines: first 3 names, then `et N autres`.
+pub fn describe_changed(changed: &[String]) -> String {
+    const SHOWN: usize = 3;
+    if changed.len() <= SHOWN {
+        changed.join(", ")
+    } else {
+        format!(
+            "{}, et {} autres",
+            changed[..SHOWN].join(", "),
+            changed.len() - SHOWN
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1747,6 +1847,77 @@ mod tests {
             Some(v) => std::env::set_var("PRISM_MSA_CLIENT_ID", v),
             None => std::env::remove_var("PRISM_MSA_CLIENT_ID"),
         }
+    }
+
+    #[test]
+    fn freshness_detects_mod_update_without_version_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let cached = manifest();
+        // Same version string, one mod re-published with new bytes.
+        let mut republished = cached.clone();
+        let entry = republished
+            .files
+            .iter_mut()
+            .find(|f| f.name == "shared-mod.jar")
+            .expect("fixture has shared-mod.jar");
+        entry.sha1 = "ffffffffffffffffffffffffffffffffffffffff".to_string();
+        entry.size += 1;
+        match freshness_of_manifests(Some(&cached), &republished, game, false) {
+            UpdateStatus::OutOfDate {
+                last_version,
+                new_version,
+                changed,
+            } => {
+                assert_eq!(last_version, "v1.0.0");
+                assert_eq!(new_version, "v1.0.0");
+                assert_eq!(changed, vec!["shared-mod.jar".to_string()]);
+            }
+            other => panic!("expected OutOfDate, got {other:?}"),
+        }
+        // Identical snapshots stay Ok (no phantom update).
+        assert!(matches!(
+            freshness_of_manifests(Some(&cached), &cached, game, false),
+            UpdateStatus::Ok { .. }
+        ));
+        // Classic version bump still reports OutOfDate.
+        let mut bumped = cached.clone();
+        bumped.version = "v1.0.1".to_string();
+        assert!(matches!(
+            freshness_of_manifests(Some(&cached), &bumped, game, false),
+            UpdateStatus::OutOfDate { .. }
+        ));
+        // No snapshot → Init.
+        assert!(matches!(
+            freshness_of_manifests(None, &republished, game, false),
+            UpdateStatus::Init
+        ));
+    }
+
+    #[test]
+    fn out_of_date_status_names_changed_mods() {
+        let s = AppState {
+            manifest: Some(manifest()),
+            update_status: UpdateStatus::OutOfDate {
+                last_version: "v1.0.0".to_string(),
+                new_version: "v1.0.0".to_string(),
+                changed: vec!["PalaMod-9.5.0.jar".to_string()],
+            },
+            ..Default::default()
+        };
+        let status = s.manifest_status();
+        assert_eq!(status.update_status, "out_of_date");
+        assert!(
+            status.detail.contains("PalaMod-9.5.0.jar"),
+            "detail names the mod: {}",
+            status.detail
+        );
+        assert_eq!(describe_changed(&[]), "");
+        assert_eq!(describe_changed(&["a".to_string()]), "a");
+        assert_eq!(
+            describe_changed(&["a", "b", "c", "d"].map(str::to_string)),
+            "a, b, c, et 1 autres"
+        );
     }
 
     #[test]

@@ -395,12 +395,16 @@ pub enum UpdateStatus {
         /// Agreed manifest version.
         version: String,
     },
-    /// Fresh manifest moved to a new `version` — update required.
+    /// Fresh manifest moved to a new `version` — update required. `changed`
+    /// lists the file names whose CDN entry changed (empty when only the
+    /// version string moved); see [`crate::integrity::diff_plans`].
     OutOfDate {
         /// Version recorded in `cdn_last.json`.
         last_version: String,
         /// Version advertised by the CDN.
         new_version: String,
+        /// Changed file names (snapshot vs fresh plan), sorted, deduped.
+        changed: Vec<String>,
     },
     /// No fresh manifest available (network/HTTP failure) — reuse cache.
     CdnFailure(String),
@@ -410,7 +414,9 @@ pub enum UpdateStatus {
 ///
 /// - `new == None` → [`UpdateStatus::CdnFailure`];
 /// - `last == None` → [`UpdateStatus::Init`];
-/// - equal → [`UpdateStatus::Ok`], else [`UpdateStatus::OutOfDate`].
+/// - equal → [`UpdateStatus::Ok`], else [`UpdateStatus::OutOfDate`]
+///   (with an empty `changed` list — pure version compare, no content diff;
+///   use the UI-layer freshness helper for the content-aware verdict).
 pub fn compare_versions(last: Option<&str>, new: Option<&str>) -> UpdateStatus {
     match (last, new) {
         (_, None) => UpdateStatus::CdnFailure("empty fresh manifest".to_string()),
@@ -421,6 +427,7 @@ pub fn compare_versions(last: Option<&str>, new: Option<&str>) -> UpdateStatus {
         (Some(l), Some(n)) => UpdateStatus::OutOfDate {
             last_version: l.to_string(),
             new_version: n.to_string(),
+            changed: Vec::new(),
         },
     }
 }
@@ -719,6 +726,7 @@ mod tests {
             UpdateStatus::OutOfDate {
                 last_version: "v1.0.0".to_string(),
                 new_version: "v1.0.1".to_string(),
+                changed: Vec::new(),
             }
         );
         assert!(matches!(

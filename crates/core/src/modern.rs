@@ -114,6 +114,45 @@ pub fn resolve_modern_java(game_dir: &Path) -> Option<PathBuf> {
     }
     Some(bin)
 }
+
+/// Resolve the experimental runtime with a NixOS fallback chain: the
+/// launcher-provisioned GraalVM 21 when it verifies, else — on a NixOS host
+/// only — a system Java 21+ from `PATH` (nixpkgs builds execute fine; the
+/// downloaded one does not without `nix-ld`). The returned `String` is a
+/// launch warning when the fallback fires.
+pub fn resolve_modern_java_with_fallback(
+    game_dir: &Path,
+) -> Option<(PathBuf, Option<String>)> {
+    resolve_modern_java_with_fallback_for(game_dir, crate::os::host_is_nixos())
+}
+
+/// Host-parameterized core of [`resolve_modern_java_with_fallback`]
+/// (hermetic tests: explicit NixOS flag instead of the cached host probe).
+fn resolve_modern_java_with_fallback_for(
+    game_dir: &Path,
+    nixos: bool,
+) -> Option<(PathBuf, Option<String>)> {
+    if let Some(bin) = resolve_modern_java(game_dir) {
+        return Some((bin, None));
+    }
+    if !nixos {
+        return None;
+    }
+    // Système nixpkgs : `java` du PATH (JAVA_HOME est déjà couvert par le
+    // repli classique de `resolve_java`). Exige 21+ : le mur RFB/lwjgl3ify
+    // refuse 1.7.10 sous Java 8.
+    let system = crate::java::check_java(Path::new("java"));
+    if system.major.is_some_and(|m| m >= MODERN_JAVA_MAJOR) {
+        return Some((
+            PathBuf::from("java"),
+            Some(format!(
+                "NixOS : runtime expérimental système (Java {}) utilisé — le GraalVM téléchargé ne s'exécute pas sans nix-ld.",
+                system.major.unwrap_or_default()
+            )),
+        ));
+    }
+    None
+}
 /// Java runtime key managed automatically from the pack flavor:
 /// `experimental` → GraalVM 21, `default` → Temurin 8. Derived at use
 /// time — the settings file keeps its `java_runtime` field for compat but
@@ -1364,5 +1403,29 @@ mod tests {
         assert!(extras.contains(&"-XstartOnFirstThread".to_string()));
         assert!(!modern_jvm_extra_args(Os::Linux, "x86_64")
             .contains(&"-XstartOnFirstThread".to_string()));
+    }
+
+    #[test]
+    fn modern_fallback_keeps_provisioned_graalvm_first() {
+        use crate::java::java_exe_name;
+        // No java21/ dir + non-NixOS host: no runtime, strictly None (same
+        // contract as `resolve_modern_java` — the fallback only extends
+        // the NixOS case).
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resolve_modern_java_with_fallback_for(dir.path(), false).is_none());
+        // Seeded, runnable GraalVM: wins verbatim, no warning — on any host.
+        let bin = dir.path().join(MODERN_JAVA_DIR).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let java = bin.join(java_exe_name(Os::current()));
+        std::fs::write(&java, b"#!/bin/sh\necho 'openjdk version \"21.0.2\"' >&2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (resolved, warning) =
+            resolve_modern_java_with_fallback_for(dir.path(), false).unwrap();
+        assert_eq!(resolved, java);
+        assert!(warning.is_none());
     }
 }

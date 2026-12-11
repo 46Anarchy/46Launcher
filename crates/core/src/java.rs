@@ -4,7 +4,8 @@
 //!
 //! Lookup order in [`resolve_java`]:
 //! 1. bundled runtime `<gameDir>/java/bin/java(.exe)` (manifest `java-*` models,
-//!    `dest: "java"`);
+//!    `dest: "java"`) — skipped on a NixOS host when the downloaded binary
+//!    cannot execute (see [`crate::os::host_is_nixos`]);
 //! 2. `$JAVA_HOME/bin/java(.exe)`;
 //! 3. bare `"java"` resolved via `PATH`.
 //!
@@ -70,13 +71,46 @@ pub fn java_home_bin() -> Option<PathBuf> {
     java_home_bin_for(Os::current())
 }
 
-/// Resolve the `java` binary for `game_dir` (no network, no spawn).
+/// Resolve the `java` binary for `game_dir`.
 ///
-/// 1. bundled `<gameDir>/java/bin/java(.exe)` when the file exists;
-/// 2. `$JAVA_HOME/bin/java(.exe)` when that file exists;
-/// 3. bare `java` (PATH lookup at spawn time).
+/// Delegates to [`resolve_java_host`] with the real host probes (NixOS
+/// detection + `$JAVA_HOME`): see that function for the ordering rules.
 pub fn resolve_java(game_dir: &Path) -> PathBuf {
-    resolve_java_for(game_dir, Os::current())
+    resolve_java_host(
+        game_dir,
+        crate::os::host_is_nixos(),
+        java_home_bin_for(Os::current()).as_deref(),
+    )
+}
+
+/// Host core of [`resolve_java`] (hermetic tests: explicit NixOS flag and
+/// `JAVA_HOME` candidate).
+///
+/// 1. bundled `<gameDir>/java/bin/java(.exe)` when the file exists —
+///    except on a NixOS-like host where the downloaded runtime exists on
+///    disk but cannot *execute* (no standard ELF interpreter without
+///    `nix-ld`): a best-effort `-version` probe then skips it so a system
+///    JVM (nixpkgs) wins over the dead binary;
+/// 2. the provided `java_home` binary;
+/// 3. bare `java` (PATH lookup at spawn time).
+///
+/// No network. The NixOS probe spawns `java -version` (best-effort,
+/// ~100 ms) only on that host with a bundled binary present.
+pub fn resolve_java_host(game_dir: &Path, nixos: bool, java_home: Option<&Path>) -> PathBuf {
+    let bundled = bundled_java_bin(game_dir);
+    if bundled.is_file() {
+        // Un runtime téléchargé mais non exécutable (interpréteur ELF
+        // absent) : préférer un Java système (JAVA_HOME puis PATH) plutôt
+        // que de lancer un binaire mort à chaque partie.
+        let bundled_dead_on_nixos = nixos && java_version_output(&bundled).is_none();
+        if !bundled_dead_on_nixos {
+            return bundled;
+        }
+    }
+    if let Some(home) = java_home {
+        return home.to_path_buf();
+    }
+    PathBuf::from("java")
 }
 
 /// OS-parameterized core of [`resolve_java`] (lets tests cover the `.exe`
@@ -481,17 +515,83 @@ fn make_provisioned_java_executable(java_bin: &Path) {
 
 /// Verify a freshly extracted runtime really is the expected `major`
 /// (`bin/java -version` parses to it).
-fn verify_provisioned_java(java_bin: &Path, major: u32) -> Result<(), crate::error::CoreError> {
+/// Verdict of probing a freshly installed runtime with `java -version`.
+enum VerifyOutcome {
+    /// Parsed major matches the expectation.
+    Ok,
+    /// Runnable but parsed to another major (wrong archive for the slot).
+    WrongMajor(u32),
+    /// No readable output at all: the binary did not spawn (NixOS without
+    /// nix-ld, stripped exec bit, corrupted extract…).
+    Unresponsive,
+}
+
+fn verify_outcome(java_bin: &Path, major: u32) -> VerifyOutcome {
     let output = java_version_output(java_bin).unwrap_or_default();
     match parse_java_major(&output) {
-        Some(m) if m == major => Ok(()),
-        Some(m) => Err(crate::error::CoreError::CdnFailure(format!(
-            "Le runtime installé n'est pas Java {major} (Java {m} détecté). Réessayez le téléchargement."
-        ))),
-        None => Err(crate::error::CoreError::CdnFailure(format!(
-            "Le runtime installé ne répond pas comme Java {major} (`java -version` illisible)."
-        ))),
+        Some(m) if m == major => VerifyOutcome::Ok,
+        Some(m) => VerifyOutcome::WrongMajor(m),
+        None => VerifyOutcome::Unresponsive,
     }
+}
+
+/// French, host-aware error for a bad verify verdict.
+///
+/// `Unresponsive` on a NixOS host names the real fixes (nixpkgs JVM,
+/// `programs.nix-ld`, chemin personnalisé) instead of the useless
+/// « réessayez le téléchargement » — retélécharger les mêmes octets
+/// échouerait à l'identique.
+fn verify_error(outcome: VerifyOutcome, major: u32, nixos: bool) -> crate::error::CoreError {
+    match outcome {
+        VerifyOutcome::Ok => unreachable!("verify_error called on a passing verdict"),
+        VerifyOutcome::WrongMajor(m) => crate::error::CoreError::CdnFailure(format!(
+            "Le runtime installé n'est pas Java {major} (Java {m} détecté). Réessayez le téléchargement."
+        )),
+        VerifyOutcome::Unresponsive if nixos => {
+            crate::error::CoreError::CdnFailure(NIXOS_RUNTIME_HINT.to_string())
+        }
+        VerifyOutcome::Unresponsive => crate::error::CoreError::CdnFailure(format!(
+            "Le runtime installé ne répond pas comme Java {major} (`java -version` illisible)."
+        )),
+    }
+}
+
+/// Guidance affichée quand un runtime téléchargé existe mais ne peut pas
+/// s'exécuter sur NixOS (interpréteur dynamique standard absent sans
+/// `programs.nix-ld`). Nomme les trois vraies solutions.
+pub const NIXOS_RUNTIME_HINT: &str = "NixOS : les JVM pré-construites téléchargées ne s'exécutent \
+pas sans nix-ld. Installez plutôt Java depuis nixpkgs (un Java 8 système est détecté \
+automatiquement), activez `programs.nix-ld` dans votre configuration NixOS, ou définissez un \
+chemin Java personnalisé dans les réglages du launcher.";
+
+/// Pre-download NixOS guard: `Some(err)` when `<gameDir>/<dir_name>/bin/java`
+/// exists but cannot execute on a NixOS host. Re-downloading the same
+/// archive would fail the same way forever, so provisioning errors out
+/// immediately with the actionable hint instead.
+///
+/// The dead dir is deliberately left in place by the install path (see
+/// [`install_java_from_bytes_in`]) exactly so this guard can recognize it;
+/// enabling nix-ld later makes the existing binary runnable and the guard
+/// passes on the next probe.
+pub fn nixos_dead_runtime_error(game_dir: &Path, dir_name: &str) -> Option<crate::error::CoreError> {
+    nixos_dead_runtime_error_for(game_dir, dir_name, crate::os::host_is_nixos())
+}
+
+/// Pure core of [`nixos_dead_runtime_error`] (hermetic tests: explicit
+/// NixOS flag instead of the cached host probe).
+pub fn nixos_dead_runtime_error_for(
+    game_dir: &Path,
+    dir_name: &str,
+    nixos: bool,
+) -> Option<crate::error::CoreError> {
+    if !nixos {
+        return None;
+    }
+    let bin = game_dir.join(dir_name).join("bin").join(exe_name());
+    if !bin.is_file() || java_version_output(&bin).is_some() {
+        return None;
+    }
+    Some(crate::error::CoreError::CdnFailure(NIXOS_RUNTIME_HINT.to_string()))
 }
 
 /// Install a Java runtime from raw archive bytes into
@@ -506,6 +606,29 @@ pub fn install_java_from_bytes_in(
     bytes: &[u8],
     dir_name: &str,
     expected_major: u32,
+) -> Result<PathBuf, crate::error::CoreError> {
+    install_java_from_bytes_in_with_host(
+        game_dir,
+        bytes,
+        dir_name,
+        expected_major,
+        crate::os::host_is_nixos(),
+    )
+}
+
+/// Host-parameterized core of [`install_java_from_bytes_in`] (hermetic
+/// tests: explicit NixOS flag instead of the cached host probe).
+///
+/// Same staging contract, plus one NixOS-only rule: an unresponsive
+/// verification (extracted binary that cannot spawn — no nix-ld) KEEPS the
+/// extracted dir in place, the exact state the pre-download guard
+/// ([`nixos_dead_runtime_error`]) recognizes to skip re-downloading.
+fn install_java_from_bytes_in_with_host(
+    game_dir: &Path,
+    bytes: &[u8],
+    dir_name: &str,
+    expected_major: u32,
+    nixos: bool,
 ) -> Result<PathBuf, crate::error::CoreError> {
     let dest = game_dir.join(dir_name);
     let staging = dest.with_extension("tmp");
@@ -529,9 +652,25 @@ pub fn install_java_from_bytes_in(
     }
     let java_bin = dest.join("bin").join(exe_name());
     make_provisioned_java_executable(&java_bin);
-    if let Err(e) = verify_provisioned_java(&java_bin, expected_major) {
-        std::fs::remove_dir_all(&dest).ok();
-        return Err(e);
+    match verify_outcome(&java_bin, expected_major) {
+        VerifyOutcome::Ok => {}
+        // NixOS sans nix-ld : le runtime extrait existe mais ne peut pas
+        // s'exécuter. Garder le dossier en place — c'est exactement l'état
+        // que le garde-fou pré-téléchargement (`nixos_dead_runtime_error`)
+        // reconnaît pour ne PAS retélécharger les mêmes octets à chaque
+        // JOUER ; l'activation de nix-ld rend ce binaire exécutable et le
+        // prochain passage le valide tel quel.
+        VerifyOutcome::Unresponsive if nixos => {
+            return Err(verify_error(
+                VerifyOutcome::Unresponsive,
+                expected_major,
+                nixos,
+            ));
+        }
+        bad => {
+            std::fs::remove_dir_all(&dest).ok();
+            return Err(verify_error(bad, expected_major, nixos));
+        }
     }
     Ok(java_bin)
 }
@@ -600,6 +739,12 @@ pub async fn provision_temurin_from_url(
     progress: Option<std::sync::Arc<JavaProgressCallback>>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf, crate::error::CoreError> {
+    // Garde-fou NixOS pré-téléchargement : un runtime déjà sur disque mais
+    // non exécutable (nix-ld absent) échouerait à l'identique après un
+    // nouveau téléchargement — erreur immédiate et actionnable, zéro octet.
+    if let Some(err) = nixos_dead_runtime_error(game_dir, dir_name) {
+        return Err(err);
+    }
     let bytes = download_temurin_bytes(url, progress, cancel, major).await?;
     if bytes.is_empty() {
         return Err(crate::error::CoreError::CdnFailure(format!(
@@ -984,5 +1129,111 @@ mod tests {
             );
         }
         assert_eq!(status.is_java8, status.major == Some(8));
+    }
+
+    #[test]
+    fn resolve_java_host_nixos_prefers_system_over_dead_bundled() {
+        let game = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        // Bundled runtime present but NOT executable: plain bytes, no chmod
+        // (the exact shape a downloaded Temurin has on NixOS without
+        // nix-ld — the ELF interpreter is missing, the file is there).
+        let bundled = game.path().join("java").join("bin").join("java");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"not-an-executable").unwrap();
+        let system = home.path().join("bin").join("java");
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, b"#!/bin/sh\n").unwrap();
+        // NixOS host: the dead bundled runtime is skipped in favor of the
+        // system JAVA_HOME binary.
+        assert_eq!(
+            resolve_java_host(game.path(), true, Some(system.as_path())),
+            system
+        );
+        // Same host, no JAVA_HOME: bare PATH `java`.
+        assert_eq!(
+            resolve_java_host(game.path(), true, None),
+            PathBuf::from("java")
+        );
+        // Non-NixOS host: pure existence ordering, the bundled file wins.
+        assert_eq!(
+            resolve_java_host(game.path(), false, Some(system.as_path())),
+            bundled
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nixos_guard_skips_download_only_for_dead_runtimes() {
+        use std::os::unix::fs::PermissionsExt;
+        let game = tempfile::tempdir().unwrap();
+        // No runtime at all: nothing to guard (first install proceeds).
+        assert!(nixos_dead_runtime_error_for(game.path(), "java", true).is_none());
+        // Non-NixOS host: never guards (plain retry path).
+        let dead = game.path().join("java").join("bin").join("java");
+        std::fs::create_dir_all(dead.parent().unwrap()).unwrap();
+        std::fs::write(&dead, b"not-an-executable").unwrap();
+        assert!(nixos_dead_runtime_error_for(game.path(), "java", false).is_none());
+        // NixOS host + dead binary: actionable error, zero download.
+        let err = nixos_dead_runtime_error_for(game.path(), "java", true).unwrap();
+        assert!(err.to_string().contains("NixOS"), "got: {err}");
+        assert!(err.to_string().contains("nix-ld"), "got: {err}");
+        // Runnable binary (prints a version): no guard — nix-ld got enabled
+        // since, the existing runtime validates as-is.
+        std::fs::write(
+            &dead,
+            "#!/bin/sh\necho 'openjdk version \"8\"' >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(nixos_dead_runtime_error_for(game.path(), "java", true).is_none());
+    }
+
+    #[test]
+    fn nixos_unresponsive_install_keeps_dir_for_the_guard() {
+        use std::io::Write as _;
+        // Fresh bytes, extracted, NOT runnable (`bin/java` is plain text):
+        // on a NixOS host the install errors with the nix-ld guidance and
+        // deliberately KEEPS the extracted dir (the pre-download guard's
+        // recognition state); on any other host the dir is removed and the
+        // generic message shows.
+        let game = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("jdk/bin/java", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"not-an-executable").unwrap();
+        let bytes = zip.finish().unwrap().get_ref().clone();
+
+        let err = install_java_from_bytes_in_with_host(
+            game.path(),
+            &bytes,
+            "java",
+            8,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NixOS"), "got: {err}");
+        assert!(
+            game.path().join("java").join("bin").join("java").is_file(),
+            "NixOS: dead runtime kept for the pre-download guard"
+        );
+
+        let game2 = tempfile::tempdir().unwrap();
+        let err = install_java_from_bytes_in_with_host(
+            game2.path(),
+            &bytes,
+            "java",
+            8,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            !err.to_string().contains("NixOS"),
+            "non-NixOS keeps the generic message: {err}"
+        );
+        assert!(
+            !game2.path().join("java").exists(),
+            "non-NixOS: failed install cleaned up"
+        );
     }
 }

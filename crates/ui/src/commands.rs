@@ -17,10 +17,10 @@ use launcher_auth::{
     request_device_code, AuthConfig, DeviceCodeResponse, MinecraftSession,
 };
 use launcher_core::{
-    build_client, check_java, compare_manifests, download_files, fetch_manifest, java8_status,
-    java_warning_for, load_manifest, needs_update, plan_downloads_for_current_os, provision_java8,
-    save_manifest, DownloadSummary, JavaProgressCallback, Manifest, UpdateStatus,
-    DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_RETRIES, MANIFEST_URL,
+    build_client, check_java, download_files, fetch_manifest, java8_status, java_warning_for,
+    needs_update, plan_downloads_for_current_os, provision_java8, save_manifest, DownloadSummary,
+    JavaProgressCallback, Manifest, UpdateStatus, DEFAULT_MAX_CONCURRENCY, DEFAULT_MAX_RETRIES,
+    MANIFEST_URL,
 };
 use tokio::sync::{mpsc, Mutex};
 
@@ -541,12 +541,15 @@ pub async fn get_manifest_status(state: &SharedState) -> ManifestStatusDto {
 
 /// Fetch the CDN manifest, update freshness, return the new status.
 pub async fn refresh_manifest(state: &SharedState) -> Result<ManifestStatusDto, String> {
-    let game_dir = state.lock().await.game_dir();
+    let (game_dir, experimental) = {
+        let s = state.lock().await;
+        (s.game_dir(), s.settings.experimental_runtime)
+    };
     let fresh = fetch_manifest(&http_client()?, MANIFEST_URL)
         .await
         .map_err(|e| format!("Impossible de joindre le CDN : {e}"))?;
     let mut s = state.lock().await;
-    s.update_status = freshness_against_cache(&game_dir, &fresh);
+    s.update_status = freshness_against_cache(&game_dir, &fresh, experimental);
     s.manifest = Some(fresh);
     Ok(s.manifest_status())
 }
@@ -556,12 +559,15 @@ async fn ensure_manifest(state: &SharedState) -> Result<Manifest, String> {
     if let Some(m) = state.lock().await.manifest.clone() {
         return Ok(m);
     }
-    let game_dir = state.lock().await.game_dir();
+    let (game_dir, experimental) = {
+        let s = state.lock().await;
+        (s.game_dir(), s.settings.experimental_runtime)
+    };
     let fresh = fetch_manifest(&http_client()?, MANIFEST_URL)
         .await
         .map_err(|e| format!("Impossible de joindre le CDN : {e}"))?;
     let mut s = state.lock().await;
-    s.update_status = freshness_against_cache(&game_dir, &fresh);
+    s.update_status = freshness_against_cache(&game_dir, &fresh, experimental);
     s.manifest = Some(fresh.clone());
     Ok(fresh)
 }
@@ -1654,7 +1660,10 @@ async fn plan_flavor_java(
         size: None,
     };
     if experimental {
-        if launcher_core::resolve_modern_java(game_dir).is_some() {
+        // NixOS : un Java 21+ système (nixpkgs) tient lieu de GraalVM
+        // (voir `resolve_modern_java_with_fallback`) — pas d'archive à
+        // télécharger dans ce cas.
+        if launcher_core::resolve_modern_java_with_fallback(game_dir).is_some() {
             phase_log("prevol-java fin frais");
             return Ok(idle);
         }
@@ -3842,10 +3851,9 @@ pub async fn play_with_outcome(
     // in French.
     let swapped = launcher_core::prune_other_flavor(&game_dir, experimental);
     let swap_lines = flavor_swap_lines(&swapped, experimental);
-    let cached = load_manifest(&launcher_core::cdn_last_path(&game_dir))
-        .ok()
-        .flatten();
-    let fresh = compare_manifests(cached.as_ref(), Some(&manifest));
+    // Version + contenu : une version inchangée dont un mod a été republié
+    // (nouveau sha1/size) doit quand même déclencher la mise à jour.
+    let fresh = freshness_against_cache(&game_dir, &manifest, experimental);
     let cdn_stale = !matches!(fresh, UpdateStatus::Ok { .. });
     let mojang_stale = launcher_core::mojang_runtime_stale(&game_dir);
     // Garde-fou bibliothèques : un `libraries/` vidé (wipe 16:41) avec une
@@ -3862,8 +3870,12 @@ pub async fn play_with_outcome(
         experimental && optimizations && launcher_core::modern_opt_mods_stale(&game_dir);
     // Flavor runtime (auto-managed): GraalVM 21 on experimental, Temurin 8
     // on default — provisioned below when missing (cheap disk probes).
+    // NixOS : le repli `resolve_modern_java_with_fallback` accepte un Java
+    // 21+ système (nixpkgs) pour le runtime expérimental — le GraalVM
+    // téléchargé n'y est pas exécutable sans nix-ld, la provision ne doit
+    // donc pas devenir obligatoire.
     let java_stale = if experimental {
-        launcher_core::resolve_modern_java(&game_dir).is_none()
+        launcher_core::resolve_modern_java_with_fallback(&game_dir).is_none()
     } else {
         !launcher_core::java8_status(&game_dir).is_java8
     };
@@ -3884,6 +3896,19 @@ pub async fn play_with_outcome(
     for line in &swap_lines {
         if let Some(c) = &console {
             c(line.clone());
+        }
+    }
+    // Traçabilité : nommer les mods/fichiers dont le CDN a changé l'entrée
+    // (la cause exacte de la mise à jour quand la version n'a pas bougé).
+    if let UpdateStatus::OutOfDate { changed, .. } = &fresh {
+        if !changed.is_empty() {
+            if let Some(c) = &console {
+                c(format!(
+                    "CDN : {} fichier(s) mis à jour ({}).",
+                    changed.len(),
+                    crate::state::describe_changed(changed),
+                ));
+            }
         }
     }
     // Cale palaforge supprimée : le modid nu `palaforge` n'est requis par rien (`palaforge-utils` est la vraie dépendance, couverte par le manifeste).
