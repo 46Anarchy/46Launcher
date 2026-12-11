@@ -129,10 +129,10 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "46Anarchy ${{ github.ref_name }}"
-          # Detailed notes for THIS release (v0.3.1): filenames carry the
+          # Detailed notes for THIS release (v0.4.0): filenames carry the
           # version — update names + highlights on every version bump.
           releaseBody: |
-            Correctif de performance : le pipeline GPU de chunks (Computium 0.1.1) ne fait plus staller le rendu.
+            NixOS natif, mises à jour de mods sans bump de version, et correctif du démarrage Windows.
 
             ## Télécharger le bon fichier
 
@@ -140,18 +140,25 @@ jobs:
             ```
             curl -fsSL https://raw.githubusercontent.com/46Anarchy/46Launcher/master/install.sh | bash
             ```
-            Ou en manuel : `46Anarchy_0.3.1_amd64.AppImage` (portable, il suffit de le lancer), `46Anarchy_0.3.1_amd64-v3.AppImage`, `46Anarchy_0.3.1_amd64.deb` (+ jumeau `-v3`), `46Anarchy-0.3.1-1.x86_64.rpm` (+ jumeau `-v3`).
+            Ou en manuel : `46Anarchy_0.4.0_amd64.AppImage` (portable, il suffit de le lancer), `46Anarchy_0.4.0_amd64-v3.AppImage`, `46Anarchy_0.4.0_amd64.deb` (+ jumeau `-v3`), `46Anarchy-0.4.0-1.x86_64.rpm` (+ jumeau `-v3`).
 
-            **Windows** — `46Anarchy_0.3.1_x64-setup.exe` (installeur) ou `46Anarchy_0.3.1_x64_en-US.msi`.
+            **NixOS** — natif désormais :
+            ```
+            nix run github:46Anarchy/46Launcher
+            ```
 
-            **macOS (Apple Silicon)** — `46Anarchy_0.3.1_aarch64.dmg` : glisser dans `/Applications`. Build non signé : clic droit → Ouvrir au premier lancement. Pas de build Mac Intel dans cette version.
+            **Windows** — `46Anarchy_0.4.0_x64-setup.exe` (installeur) ou `46Anarchy_0.4.0_x64_en-US.msi`.
+
+            **macOS (Apple Silicon)** — `46Anarchy_0.4.0_aarch64.dmg` : glisser dans `/Applications`. Build non signé : clic droit → Ouvrir au premier lancement. Pas de build Mac Intel dans cette version.
 
             Pas de Java à installer — le launcher provisionne son propre runtime automatiquement (Temurin 8 pour le classique, GraalVM 21 pour l'expérimental). Il vous faut un compte Microsoft possédant Minecraft: Java Edition.
 
             ## Quoi de neuf
 
-            - **Computium 0.1.1 inclus** : les readbacks GPU synchrones qui provoquaient des micro-freezes de 2 à 5 secondes pendant l'exploration sont désormais échantillonnés dans le temps ; les journaux de validation sont regroupés (une ligne de stats toutes les ~10 s, les divergences restent loggées immédiatement), avec trois réglages dans `computium.cfg`.
-            - **Nettoyage automatique** des anciennes versions des mods de la pile expérimentale : passer un mod à une nouvelle version ne laisse plus deux copies dans `mods/`.
+            - **Support NixOS** : flake (`nix run` / `nix profile install`), détection à l'exécution — un Java système (nixpkgs) est utilisé automatiquement pour le jeu, y compris un Java 21+ pour la branche expérimentale. Les JVM pré-construites téléchargées ne s'y exécutent pas sans nix-ld : le launcher le détecte, refuse de retélécharger un runtime mort et affiche la marche à suivre (nix-ld, JDK nixpkgs ou chemin Java personnalisé). L'installateur `install.sh` survivait à peine sur NixOS — corrigé.
+            - **Mises à jour de mods sans bump de version** : un mod republié sur le CDN (nouveau sha1/taille, version du manifeste inchangée — le cas fspatch) est désormais détecté et réinstallé au prochain JOUER ; les fichiers modifiés sont nommés dans le statut (« Mise à jour disponible : N fichier(s) modifié(s) ») au lieu d'un faux « À jour ».
+            - **Correctif Windows** : « Ouvrez dans l'app Tauri — backend indisponible » au démarrage sur certaines machines (course d'injection WebView2) — le pont est attendu jusqu'à 5 s et la page se réessaie automatiquement une fois avant d'afficher le bandeau.
+            - Le lanceur affiche la cause exacte des échecs d'exécution des runtimes sur NixOS au lieu d'un générique « `java -version` illisible ».
 
             ## Contenu
 
