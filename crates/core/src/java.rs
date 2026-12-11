@@ -573,7 +573,10 @@ chemin Java personnalisé dans les réglages du launcher.";
 /// [`install_java_from_bytes_in`]) exactly so this guard can recognize it;
 /// enabling nix-ld later makes the existing binary runnable and the guard
 /// passes on the next probe.
-pub fn nixos_dead_runtime_error(game_dir: &Path, dir_name: &str) -> Option<crate::error::CoreError> {
+pub fn nixos_dead_runtime_error(
+    game_dir: &Path,
+    dir_name: &str,
+) -> Option<crate::error::CoreError> {
     nixos_dead_runtime_error_for(game_dir, dir_name, crate::os::host_is_nixos())
 }
 
@@ -591,7 +594,9 @@ pub fn nixos_dead_runtime_error_for(
     if !bin.is_file() || java_version_output(&bin).is_some() {
         return None;
     }
-    Some(crate::error::CoreError::CdnFailure(NIXOS_RUNTIME_HINT.to_string()))
+    Some(crate::error::CoreError::CdnFailure(
+        NIXOS_RUNTIME_HINT.to_string(),
+    ))
 }
 
 /// Install a Java runtime from raw archive bytes into
@@ -1180,11 +1185,7 @@ mod tests {
         assert!(err.to_string().contains("nix-ld"), "got: {err}");
         // Runnable binary (prints a version): no guard — nix-ld got enabled
         // since, the existing runtime validates as-is.
-        std::fs::write(
-            &dead,
-            "#!/bin/sh\necho 'openjdk version \"8\"' >&2\n",
-        )
-        .unwrap();
+        std::fs::write(&dead, "#!/bin/sh\necho 'openjdk version \"8\"' >&2\n").unwrap();
         std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(nixos_dead_runtime_error_for(game.path(), "java", true).is_none());
     }
@@ -1204,14 +1205,8 @@ mod tests {
         zip.write_all(b"not-an-executable").unwrap();
         let bytes = zip.finish().unwrap().get_ref().clone();
 
-        let err = install_java_from_bytes_in_with_host(
-            game.path(),
-            &bytes,
-            "java",
-            8,
-            true,
-        )
-        .unwrap_err();
+        let err =
+            install_java_from_bytes_in_with_host(game.path(), &bytes, "java", 8, true).unwrap_err();
         assert!(err.to_string().contains("NixOS"), "got: {err}");
         assert!(
             game.path().join("java").join("bin").join("java").is_file(),
@@ -1219,14 +1214,8 @@ mod tests {
         );
 
         let game2 = tempfile::tempdir().unwrap();
-        let err = install_java_from_bytes_in_with_host(
-            game2.path(),
-            &bytes,
-            "java",
-            8,
-            false,
-        )
-        .unwrap_err();
+        let err = install_java_from_bytes_in_with_host(game2.path(), &bytes, "java", 8, false)
+            .unwrap_err();
         assert!(
             !err.to_string().contains("NixOS"),
             "non-NixOS keeps the generic message: {err}"

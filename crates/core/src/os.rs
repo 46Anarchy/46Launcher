@@ -226,7 +226,10 @@ mod tests {
         assert!(host_is_nixos_from(Some("ID=\"nixos\"\n"), false));
         assert!(host_is_nixos_from(Some("ID=NixOS\n"), false));
         // VARIANT_ID or a comment mentioning nixos must never match.
-        assert!(!host_is_nixos_from(Some("ID=ubuntu\nVARIANT_ID=nixos\n"), false));
+        assert!(!host_is_nixos_from(
+            Some("ID=ubuntu\nVARIANT_ID=nixos\n"),
+            false
+        ));
         assert!(!host_is_nixos_from(
             Some("# nixos everywhere!\nID=fedora\n"),
             false

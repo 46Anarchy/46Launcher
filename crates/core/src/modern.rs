@@ -120,9 +120,7 @@ pub fn resolve_modern_java(game_dir: &Path) -> Option<PathBuf> {
 /// only — a system Java 21+ from `PATH` (nixpkgs builds execute fine; the
 /// downloaded one does not without `nix-ld`). The returned `String` is a
 /// launch warning when the fallback fires.
-pub fn resolve_modern_java_with_fallback(
-    game_dir: &Path,
-) -> Option<(PathBuf, Option<String>)> {
+pub fn resolve_modern_java_with_fallback(game_dir: &Path) -> Option<(PathBuf, Option<String>)> {
     resolve_modern_java_with_fallback_for(game_dir, crate::os::host_is_nixos())
 }
 
@@ -1423,8 +1421,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let (resolved, warning) =
-            resolve_modern_java_with_fallback_for(dir.path(), false).unwrap();
+        let (resolved, warning) = resolve_modern_java_with_fallback_for(dir.path(), false).unwrap();
         assert_eq!(resolved, java);
         assert!(warning.is_none());
     }
